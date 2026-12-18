@@ -5,11 +5,13 @@ import asyncio
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional, Tuple
 import hashlib
+import hmac
+import re
 import uuid
 
 # Core libraries
 import requests
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Header, Request
 from pydantic import BaseModel
 import uvicorn
 
@@ -35,24 +37,29 @@ logger = logging.getLogger(__name__)
 
 # Configuration
 class Config:
-    # API Keys - Set these as environment variables
-    PINECONE_API_KEY = os.getenv("PINECONE_API_KEY", "pcsk_zRyjS_2FyS6uk3NsKW9AHPzDvvQPzANF2S3B67MS6UZ7ax6tnJfmCbLiYXrEcBJFHzcHg")
-    GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY", "AIzaSyB3N9BHeIWs_8sdFK76PU-v9N6prcIq2Hw")
-    GREEN_API_ID_INSTANCE = os.getenv("GREEN_API_ID_INSTANCE", "7105287498")
-    GREEN_API_TOKEN = os.getenv("GREEN_API_TOKEN", "0017430b3b204cf28ac14a41cc5ede0ce8e5a68d91134d5fbe")
+    # API keys come only from the environment (see .env.example). The keys
+    # that used to be hard-coded here are public in git history: rotate them.
+    OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+    PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
+    # Either spelling works (the README used the second ones).
+    GREEN_API_ID_INSTANCE = os.getenv("GREEN_API_ID_INSTANCE") or os.getenv("GREEN_API_INSTANCE_ID")
+    GREEN_API_TOKEN = os.getenv("GREEN_API_TOKEN") or os.getenv("GREEN_API_ACCESS_TOKEN")
 
-    #OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-    #PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
-    #GREEN_API_INSTANCE_ID = os.getenv("GREEN_API_INSTANCE_ID")
-    #GREEN_API_ACCESS_TOKEN = os.getenv("GREEN_API_ACCESS_TOKEN")
-    
+    # Optional: if set, /webhook requires "Authorization: Bearer <token>"
+    # (set the same value as webhookUrlToken in the Green API console).
+    WEBHOOK_TOKEN = os.getenv("WEBHOOK_TOKEN", "")
+    # Required for /add-document and /stats. Unset = those endpoints are off,
+    # so nobody can inject text into the medical knowledge base.
+    ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
+
     # Pinecone settings
-    PINECONE_INDEX_NAME = "cancel"
-    PINECONE_DIMENSION = 1536  # OpenAI embedding dimension
-    
-    # OpenAI settings
-    OPENAI_MODEL = "gpt-4"
-    EMBEDDING_MODEL = "text-embedding-ada-002"
+    PINECONE_INDEX_NAME = os.getenv("PINECONE_INDEX_NAME", "cancel")
+    PINECONE_DIMENSION = 1536  # text-embedding-3-small dimension (same as ada-002)
+
+    # OpenAI settings. gpt-4 snapshots were shut down in 2026 and OpenAI names
+    # gpt-5.5 as the replacement; text-embedding-ada-002 is legacy.
+    OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.5")
+    EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
     
     # Conversation settings
     MAX_CONVERSATION_LENGTH = 10  # Keep last 10 exchanges
@@ -61,15 +68,58 @@ class Config:
     # Database
     DB_PATH = "conversations.db"
 
-# Pydantic models
-class WhatsAppMessage(BaseModel):
-    messageData: dict
-    idMessage: str
-    timestamp: int
-    typeMessage: str
-    chatId: str
-    senderId: str
-    senderName: str
+_missing = [k for k in ("OPENAI_API_KEY", "PINECONE_API_KEY", "GREEN_API_ID_INSTANCE", "GREEN_API_TOKEN")
+            if not getattr(Config, k)]
+if _missing:
+    raise RuntimeError(f"Missing required environment variables: {', '.join(_missing)}")
+
+# Messages suggesting the person may be in danger. Keyword matching is crude,
+# so it errs towards showing crisis resources; it never replaces the answer.
+DISTRESS_PATTERNS = re.compile(
+    r"\b(suicid\w*|kill(ing)? myself|end (it all|my life)|want to die|don'?t want to (live|be here)"
+    r"|self[- ]?harm|hurt(ing)? myself|no reason to live|can'?t go on|better off dead)\b",
+    re.IGNORECASE,
+)
+
+
+def suggests_distress(text: str) -> bool:
+    return bool(DISTRESS_PATTERNS.search(text or ""))
+
+
+def _token_matches(header_value: Optional[str], expected: str) -> bool:
+    supplied = (header_value or "").strip()
+    if supplied.lower().startswith("bearer "):
+        supplied = supplied[7:].strip()
+    return hmac.compare_digest(supplied, expected)
+
+
+def parse_green_api_webhook(payload: dict) -> Optional[Dict[str, str]]:
+    """Pull the text message out of a Green API incomingMessageReceived webhook.
+
+    Green API nests the sender under senderData and the message under
+    messageData; returns None for anything that isn't an incoming text.
+    """
+    if payload.get("typeWebhook") != "incomingMessageReceived":
+        return None
+    sender = payload.get("senderData") or {}
+    message = payload.get("messageData") or {}
+    kind = message.get("typeMessage")
+    if kind == "textMessage":
+        text = (message.get("textMessageData") or {}).get("textMessage", "")
+    elif kind == "extendedTextMessage":
+        text = (message.get("extendedTextMessageData") or {}).get("text", "")
+    else:
+        return None
+    chat_id = sender.get("chatId", "")
+    if not text.strip() or not chat_id:
+        return None
+    return {
+        "chat_id": chat_id,
+        "user_id": sender.get("sender") or chat_id,
+        "sender_name": sender.get("senderName", ""),
+        "text": text,
+    }
+
 
 class ConversationEntry(BaseModel):
     user_id: str
@@ -246,8 +296,8 @@ class VectorDBManager:
 # WhatsApp Integration
 class WhatsAppManager:
     def __init__(self):
-        self.instance_id = Config.GREEN_API_INSTANCE_ID
-        self.access_token = Config.GREEN_API_ACCESS_TOKEN
+        self.instance_id = Config.GREEN_API_ID_INSTANCE
+        self.access_token = Config.GREEN_API_TOKEN
         self.base_url = f"https://api.green-api.com/waInstance{self.instance_id}"
     
     def send_message(self, chat_id: str, message: str) -> bool:
@@ -368,11 +418,13 @@ Always maintain a warm, supportive tone while being informative and helpful."""
             ]
             
             # Generate response using OpenAI
+            # (This passed the Google API key as the model name.) No custom
+            # temperature: GPT-5-family models only accept the default, and
+            # max_completion_tokens works for every current chat model.
             response = openai.chat.completions.create(
-                model=Config.GOOGLE_API_KEY,
+                model=Config.OPENAI_MODEL,
                 messages=messages,
-                max_tokens=800,
-                temperature=0.7
+                max_completion_tokens=800,
             )
             
             ai_response = response.choices[0].message.content.strip()
@@ -398,7 +450,7 @@ class CancerSupportChatbot:
         self.ai_generator = AIResponseGenerator(self.vector_db, self.db_manager)
         
         # Initialize OpenAI
-        openai.api_key = Config.GOOGLE_API_KEY
+        openai.api_key = Config.OPENAI_API_KEY
         
         logger.info("Cancer Support Chatbot initialized successfully")
     
@@ -420,6 +472,13 @@ class CancerSupportChatbot:
                 response = self.get_help_message()
             elif user_message.lower().strip() in ['/emergency', 'emergency']:
                 response = self.get_emergency_message()
+            elif suggests_distress(user_message):
+                # Crisis resources first, before anything the model says.
+                logger.warning(f"Distress language detected for {user_id}; sending crisis resources")
+                response = (
+                    "I'm really sorry you're feeling this way. You don't have to face it alone, "
+                    "and talking to someone right now can help.\n\n" + self.get_emergency_message()
+                )
             else:
                 # Generate AI response
                 response = self.ai_generator.generate_response(user_message, user_id)
@@ -488,7 +547,8 @@ Remember: Always consult your healthcare team for medical decisions. I'm here to
         return """🚨 **EMERGENCY RESOURCES**
 
 **Immediate Medical Emergency:**
-• Call emergency services (911, 999, etc.)
+• Nigeria: call 112 (national emergency number)
+• Elsewhere: your local emergency number (911, 999, etc.)
 • Go to your nearest emergency room
 
 **Cancer-Specific Urgent Concerns:**
@@ -528,40 +588,50 @@ app = FastAPI(title="Cancer Support Chatbot", version="1.0.0")
 # Initialize chatbot
 chatbot = CancerSupportChatbot()
 
+def _require_admin(authorization: Optional[str]):
+    if not Config.ADMIN_TOKEN:
+        raise HTTPException(status_code=404, detail="Not found")
+    if not _token_matches(authorization, Config.ADMIN_TOKEN):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
 @app.post("/webhook")
-async def webhook(message: WhatsAppMessage, background_tasks: BackgroundTasks):
-    """Webhook endpoint for receiving WhatsApp messages"""
+async def webhook(request: Request, background_tasks: BackgroundTasks,
+                  authorization: Optional[str] = Header(None)):
+    """Webhook endpoint for Green API notifications.
+
+    Takes the raw JSON: the old fixed schema expected chatId/senderId/typeMessage
+    at the top level, which Green API never sends, so every real message was
+    rejected with 422.
+    """
+    if Config.WEBHOOK_TOKEN and not _token_matches(authorization, Config.WEBHOOK_TOKEN):
+        raise HTTPException(status_code=401, detail="Unauthorized")
     try:
-        # Extract message data
-        message_data = message.messageData
-        
-        # Skip if not a text message
-        if message.typeMessage != "textMessage":
-            return {"status": "ignored", "reason": "Not a text message"}
-        
-        text_message = message_data.get("textMessageData", {}).get("textMessage", "")
-        chat_id = message.chatId
-        user_id = message.senderId
-        sender_name = message.senderName
-        
-        if not text_message.strip():
-            return {"status": "ignored", "reason": "Empty message"}
-        
+        payload = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Body must be JSON")
+    try:
+        msg = parse_green_api_webhook(payload if isinstance(payload, dict) else {})
+        if msg is None:
+            return {"status": "ignored", "reason": "Not an incoming text message"}
+
         # Process message in background
         background_tasks.add_task(
             chatbot.process_message,
-            chat_id, user_id, text_message, sender_name
+            msg["chat_id"], msg["user_id"], msg["text"], msg["sender_name"]
         )
-        
+
         return {"status": "processing"}
-        
+
     except Exception as e:
         logger.error(f"Webhook error: {e}")
         raise HTTPException(status_code=500, detail="Internal server error")
 
 @app.post("/add-document")
-async def add_document(content: str, title: str, source: str = "Manual Upload", category: str = "general"):
-    """Endpoint to add documents to the vector database"""
+async def add_document(content: str, title: str, source: str = "Manual Upload", category: str = "general",
+                       authorization: Optional[str] = Header(None)):
+    """Endpoint to add documents to the vector database (admin only)"""
+    _require_admin(authorization)
     try:
         metadata = {
             "title": title,
@@ -584,8 +654,9 @@ async def health_check():
     }
 
 @app.get("/stats")
-async def get_stats():
-    """Get chatbot statistics"""
+async def get_stats(authorization: Optional[str] = Header(None)):
+    """Get chatbot statistics (admin only)"""
+    _require_admin(authorization)
     try:
         with chatbot.db_manager.get_connection() as conn:
             cursor = conn.cursor()
@@ -657,6 +728,6 @@ if __name__ == "__main__":
     uvicorn.run(
         app,
         host="0.0.0.0",
-        port=8000,
+        port=int(os.getenv("PORT", "8000")),
         log_level="info"
     )
