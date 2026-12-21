@@ -33,7 +33,7 @@ An advanced AI-powered WhatsApp chatbot designed to provide compassionate suppor
 
 ### 🛡️ **Safety & Compliance**
 - **Medical Disclaimers**: Automatic inclusion of safety warnings
-- **Emergency Resources**: Quick access to crisis helplines and emergency contacts
+- **Emergency Resources**: Quick access to crisis helplines and emergency contacts; messages that mention self-harm or not wanting to live get crisis resources first (keyword matching, so it errs on the side of showing them)
 - **Boundary Maintenance**: Clear separation between support and medical advice
 - **Privacy Protection**: No external data sharing, local storage only
 
@@ -46,7 +46,7 @@ graph TD
     C --> D[FastAPI Application]
     D --> E[Database Manager]
     D --> F[AI Response Generator]
-    F --> G[OpenAI GPT-4]
+    F --> G[OpenAI chat model]
     F --> H[Pinecone Vector DB]
     E --> I[SQLite Database]
     D --> J[WhatsApp Response]
@@ -63,7 +63,7 @@ graph TD
 - **Pydantic**: Data validation and settings management
 
 ### AI & ML Services
-- **OpenAI GPT-4**: Advanced language model for empathetic responses
+- **OpenAI chat model** (`OPENAI_MODEL`, default `gpt-5.5`): language model for empathetic responses
 - **OpenAI Embeddings**: Text embeddings for semantic search
 - **Pinecone**: Managed vector database for medical information retrieval
 
@@ -75,7 +75,7 @@ graph TD
 ## 📋 Prerequisites
 
 - Python 3.8 or higher
-- OpenAI API account with GPT-4 access
+- OpenAI API account
 - Pinecone account for vector database
 - Green API account for WhatsApp integration
 - Basic understanding of cancer care (for content curation)
@@ -112,6 +112,15 @@ PINECONE_API_KEY=your_pinecone_api_key_here
 GREEN_API_INSTANCE_ID=your_green_api_instance_id
 GREEN_API_ACCESS_TOKEN=your_green_api_access_token
 
+# Optional: same value as webhookUrlToken in the Green API console
+WEBHOOK_TOKEN=
+# Required for /add-document and /stats ("Authorization: Bearer <token>")
+ADMIN_TOKEN=
+
+# Optional model overrides
+# OPENAI_MODEL=gpt-5.5
+# EMBEDDING_MODEL=text-embedding-3-small
+
 # Application Settings
 PORT=8000
 DEBUG=False
@@ -138,7 +147,7 @@ https://your-domain.com/webhook
 
 ### 🤖 **OpenAI API Setup**
 
-OpenAI provides access to GPT-4 and embedding models for natural language processing.
+OpenAI provides the chat model (`OPENAI_MODEL`) and the `text-embedding-3-small` embedding model.
 
 **What it does:**
 - Generates empathetic, contextual responses to patient questions
@@ -153,7 +162,6 @@ OpenAI provides access to GPT-4 and embedding models for natural language proces
 5. Add the API key to your `.env` file
 
 **Important Notes:**
-- GPT-4 access requires a paid account with previous API usage
 - Monitor usage to avoid unexpected costs
 - Consider using GPT-3.5-turbo for development/testing
 
@@ -177,7 +185,7 @@ Pinecone stores and indexes medical information for intelligent retrieval.
 2. Create a free account (includes generous free tier)
 3. Create a new index:
    - **Index Name**: `cancer-support-db`
-   - **Dimensions**: `1536` (for OpenAI ada-002 embeddings)
+   - **Dimensions**: `1536` (for OpenAI text-embedding-3-small)
    - **Metric**: `cosine`
    - **Environment**: Select your preferred region
 4. Get your API key from the dashboard
